@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -815,8 +816,8 @@ func Retry(ctx context.Context, request OCIRetryableRequest, operation OCIOperat
 		err      error
 	}
 
-	var response OCIResponse
-	var err error
+	var resultMu sync.RWMutex
+	var latestResponse OCIResponse
 	retrierChannel := make(chan retrierResult, 1)
 
 	validated, validateError := policy.validate()
@@ -827,6 +828,9 @@ func Retry(ctx context.Context, request OCIRetryableRequest, operation OCIOperat
 	initialAttemptTime := time.Now()
 
 	go func() {
+		var response OCIResponse
+		var err error
+
 		// Deal with panics more graciously
 		defer func() {
 			if r := recover(); r != nil {
@@ -880,6 +884,9 @@ func Retry(ctx context.Context, request OCIRetryableRequest, operation OCIOperat
 				rsc.Seek(curPos, io.SeekStart)
 			}
 			response, err = operation(ctx, request, rsc, extraHeaders)
+			resultMu.Lock()
+			latestResponse = response
+			resultMu.Unlock()
 
 			operationResponse := NewOCIOperationResponseExtended(response, err, currentOperationAttempt, endOfWindowTime, backoffScalingFactor, initialAttemptTime)
 
@@ -906,7 +913,12 @@ func Retry(ctx context.Context, request OCIRetryableRequest, operation OCIOperat
 			}
 			Debugln(fmt.Sprintf("waiting %v before retrying operation", duration))
 			// sleep before retrying the operation
-			<-time.After(duration)
+			select {
+			case <-ctx.Done():
+				retrierChannel <- retrierResult{response, ctx.Err()}
+				return
+			case <-time.After(duration):
+			}
 		}
 		retryEndTime := time.Now()
 		Debugln(fmt.Sprintf("Total Latency for this API call is: %v ms", retryEndTime.Sub(retryStartTime).Milliseconds()))
@@ -915,7 +927,9 @@ func Retry(ctx context.Context, request OCIRetryableRequest, operation OCIOperat
 
 	select {
 	case <-ctx.Done():
-		return response, ctx.Err()
+		resultMu.RLock()
+		defer resultMu.RUnlock()
+		return latestResponse, ctx.Err()
 	case result := <-retrierChannel:
 		return result.response, result.err
 	}
